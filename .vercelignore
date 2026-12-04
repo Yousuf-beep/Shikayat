@@ -2,3 +2,5 @@ screenshots/
 test_shikayat.py
 render.yaml
 *.db
+.venv/
+__pycache__/

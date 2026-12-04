@@ -169,23 +169,28 @@ Every `git push` to `main` redeploys automatically.
 
 ### Option B: Vercel
 
-The repo also works on **[Vercel](https://vercel.com)** with no changes:
-- `api/index.py` exposes the app as a Vercel Python function (the class `handler`).
-- `vercel.json` sends every URL to that function.
+The repo works on **[Vercel](https://vercel.com)** with no changes:
+- `app.py` exposes the app as a standard WSGI callable named `app`.
+- `vercel.json` builds `app.py` with Vercel's Python runtime and sends every URL to it, whatever
+  framework preset the project has.
 - `.vercelignore` keeps tests and screenshots out of the deployment bundle.
 
 Steps:
 1. Push the repo to GitHub (step 1 above).
 2. vercel.com → **Add New… → Project** → import the `shikayat` repo.
-3. Framework preset: **Other**. Leave the build and output settings empty.
+3. Project name in lowercase (`shikayat`). Leave the preset, build and output settings as they are.
 4. Under **Environment Variables**, add `GOV_PASSWORD` = your officer password.
 5. Click **Deploy**. You get a URL like `https://shikayat.vercel.app`.
 
-**Vercel notes:** Vercel runs the app as short-lived serverless copies, so the SQLite database
-lives in `/tmp`. It is temporary, and different copies don't share data. That's fine for a demo,
-but complaints can disappear between visits. Officer login keeps working across copies because the
-login cookie comes from the password, not from server memory. For permanent storage, use Render with
-a disk, or a hosted database.
+**Permanent storage (recommended for production):** Vercel runs the app as short-lived serverless
+copies, so without a database the complaints live in a temporary SQLite file in `/tmp` and can
+disappear between visits (the officer dashboard shows a warning). To keep them:
+1. In the Vercel project → **Storage** → **Create Database** → **Neon** (Postgres, free tier) → connect it to the project.
+   This adds `DATABASE_URL` to the project's environment variables.
+2. **Deployments** → latest deployment → **⋯ → Redeploy**.
+
+The app creates its tables on first use. Any Postgres works: set `DATABASE_URL` (or `POSTGRES_URL`)
+to its connection string, on Vercel, Render or locally.
 
 ## 9. Project structure
 

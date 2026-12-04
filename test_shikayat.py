@@ -212,5 +212,50 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(self.request("/does-not-exist")[0], 404)
 
 
+# ===========================================================================
+# PART 3 - the WSGI entry point that Vercel (or gunicorn) runs
+# ===========================================================================
+
+class TestWSGIApp(unittest.TestCase):
+
+    def call(self, method, path, data=None, cookie=""):
+        """Call app.app the way a WSGI server does. Returns (status code, headers dict, body)."""
+        import io
+        from wsgiref.util import setup_testing_defaults
+        import app as entry
+
+        path, _, query = path.partition("?")
+        body = urllib.parse.urlencode(data).encode() if data else b""
+        environ = {"REQUEST_METHOD": method, "PATH_INFO": path, "QUERY_STRING": query,
+                   "CONTENT_LENGTH": str(len(body)), "wsgi.input": io.BytesIO(body), "HTTP_COOKIE": cookie}
+        setup_testing_defaults(environ)
+        result = {}
+        def start_response(status, headers):
+            result["status"], result["headers"] = int(status.split()[0]), dict(headers)
+        content = b"".join(entry.app(environ, start_response)).decode()
+        return result["status"], result["headers"], content
+
+    def test_wsgi_full_flow(self):
+        status, _, page = self.call("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("Report civic problems", page)
+
+        status, headers, _ = self.call("POST", "/citizen/submit",
+                                       {"text": "no water supply for three days near Silk Board"})
+        self.assertEqual(status, 303)
+        complaint_id = int(headers["Location"].split("=")[1])
+        status, _, page = self.call("GET", f"/citizen/complaint?id={complaint_id}")
+        self.assertEqual(status, 200)
+        self.assertIn("BWSSB", page)
+
+        _, headers, _ = self.call("POST", "/gov/login", {"password": shikayat.GOV_PASSWORD})
+        cookie = headers["Set-Cookie"].split(";")[0]
+        self.assertIn(shikayat.reference_id(complaint_id), self.call("GET", "/gov", cookie=cookie)[2])
+
+        self.assertEqual(self.call("HEAD", "/")[0], 200)
+        self.assertEqual(self.call("GET", "/nope")[0], 404)
+        self.assertEqual(self.call("POST", "/gov/update", {"id": "abc", "status": "Open"}, cookie=cookie)[0], 303)
+
+
 if __name__ == "__main__":
     unittest.main()

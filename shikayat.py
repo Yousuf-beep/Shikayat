@@ -47,15 +47,18 @@ FILE LAYOUT
 
 import hashlib
 import html
+import io
 import os
 import re
 import secrets
 import sqlite3
 import sys
+import traceback
 import webbrowser
 from collections import Counter, defaultdict
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
@@ -68,10 +71,20 @@ from sklearn.model_selection import StratifiedKFold, cross_val_predict, cross_va
 from sklearn.naive_bayes import MultinomialNB
 from sklearn.pipeline import make_pipeline
 
-DATABASE_FILE = os.environ.get("DATABASE_FILE", "shikayat.db")
+ON_VERCEL = bool(os.environ.get("VERCEL"))
+ON_HTTPS_HOST = ON_VERCEL or bool(os.environ.get("RENDER"))   # both serve the app over HTTPS only
+
+# Storage: a hosted Postgres database if DATABASE_URL (or Vercel's POSTGRES_URL) is set,
+# otherwise a local SQLite file. Serverless hosts only allow writing to /tmp.
+DATABASE_URL = os.environ.get("DATABASE_URL") or os.environ.get("POSTGRES_URL") or ""
+USE_POSTGRES = DATABASE_URL.startswith(("postgres://", "postgresql://"))
+DATABASE_FILE = os.environ.get("DATABASE_FILE") or ("/tmp/shikayat.db" if ON_VERCEL else "shikayat.db")
+
 # Cloud hosts (Render, Railway, etc.) tell the app which port to use via the PORT variable.
 PORT = int(os.environ.get("PORT", 8000))
 RUNNING_IN_CLOUD = "PORT" in os.environ
+
+IST = timezone(timedelta(hours=5, minutes=30), "IST")   # cloud servers run on UTC
 
 # Password for the government portal. Set GOV_PASSWORD on your host to change it.
 GOV_PASSWORD = os.environ.get("GOV_PASSWORD", "officer123")
@@ -504,6 +517,18 @@ def train_classifier():
     return model
 
 
+def current_model():
+    """The trained model, retrained whenever the number of officer corrections changes.
+    On serverless hosts many copies of the app run at once; this keeps every copy in step
+    with corrections made through any of them (training takes well under a second)."""
+    global MODEL, MODEL_CORRECTIONS
+    with connect() as db:
+        corrections = db.execute("SELECT COUNT(*) AS n FROM corrections").fetchone()["n"]
+    if MODEL is None or corrections != MODEL_CORRECTIONS:
+        MODEL, MODEL_CORRECTIONS = train_classifier(), corrections
+    return MODEL
+
+
 def evaluate_model():
     """Honest accuracy: 5-fold cross-validation (train on 80%, test on the unseen 20%, 5 times)."""
     examples = all_training_examples()
@@ -529,44 +554,68 @@ def evaluate_model():
 # 4. DATABASE  (SQLite - a single file, no setup needed)
 # ===========================================================================
 
+class PostgresDB:
+    """Lets the rest of the code use SQLite-style '?' placeholders on Postgres too."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def execute(self, sql, params=()):
+        return self.conn.execute(sql.replace("?", "%s"), params)
+
+
 @contextmanager
 def connect():
     """Open the database, save changes when done, and always close it."""
-    db = sqlite3.connect(DATABASE_FILE)
-    db.row_factory = sqlite3.Row  # lets us use row["column"] instead of row[0]
+    if USE_POSTGRES:
+        import psycopg                      # only needed when a hosted database is configured
+        from psycopg.rows import dict_row
+        # prepare_threshold=None: works through connection poolers (Neon, Supabase, PgBouncer)
+        conn = psycopg.connect(DATABASE_URL, row_factory=dict_row, prepare_threshold=None, connect_timeout=10)
+        db = PostgresDB(conn)
+    else:
+        conn = db = sqlite3.connect(DATABASE_FILE, timeout=10)
+        conn.row_factory = sqlite3.Row  # lets us use row["column"] instead of row[0]
     try:
         yield db
-        db.commit()
+        conn.commit()
     finally:
-        db.close()
+        conn.close()
 
 
 def setup_database():
-    with connect() as db:
-        db.execute("""CREATE TABLE IF NOT EXISTS complaints (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TEXT, updated_at TEXT, name TEXT, phone TEXT, text TEXT,
-            department TEXT, confidence REAL, runner_up TEXT,
-            urgency TEXT, reasons TEXT, location TEXT, spelling TEXT,
-            status TEXT, remark TEXT)""")
-        db.execute("CREATE TABLE IF NOT EXISTS corrections (text TEXT, department TEXT)")
+    id_column = "id SERIAL PRIMARY KEY" if USE_POSTGRES else "id INTEGER PRIMARY KEY AUTOINCREMENT"
+    for attempt in range(2):  # two serverless copies starting at once can race on CREATE TABLE
+        try:
+            with connect() as db:
+                db.execute(f"""CREATE TABLE IF NOT EXISTS complaints (
+                    {id_column},
+                    created_at TEXT, updated_at TEXT, name TEXT, phone TEXT, text TEXT,
+                    department TEXT, confidence REAL, runner_up TEXT,
+                    urgency TEXT, reasons TEXT, location TEXT, spelling TEXT,
+                    status TEXT, remark TEXT)""")
+                db.execute("CREATE TABLE IF NOT EXISTS corrections (text TEXT, department TEXT)")
+            return
+        except Exception:
+            if attempt:
+                raise
 
 
 def now():
-    return datetime.now().strftime("%Y-%m-%d %H:%M")
+    return datetime.now(IST).strftime("%Y-%m-%d %H:%M")
 
 
 def save_complaint(name, phone, text, result):
+    sql = """INSERT INTO complaints (created_at, updated_at, name, phone, text, department,
+             confidence, runner_up, urgency, reasons, location, spelling, status, remark)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Open', '')"""
+    params = (now(), now(), name, phone, text, str(result["department"]), result["confidence"],
+              str(result["runner_up"]), result["urgency"], result["reasons"], result["location"],
+              result["spelling"])
     with connect() as db:
-        cursor = db.execute(
-            """INSERT INTO complaints (created_at, updated_at, name, phone, text, department,
-               confidence, runner_up, urgency, reasons, location, spelling, status, remark)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Open', '')""",
-            (now(), now(), name, phone, text, str(result["department"]), result["confidence"],
-             str(result["runner_up"]), result["urgency"], result["reasons"], result["location"],
-             result["spelling"]),
-        )
-        return cursor.lastrowid
+        if USE_POSTGRES:
+            return db.execute(sql + " RETURNING id", params).fetchone()["id"]
+        return db.execute(sql, params).lastrowid
 
 
 def get_complaint(complaint_id):
@@ -621,7 +670,7 @@ def reference_id(complaint_id):
 def parse_reference(ref):
     """'SHK-0007', 'shk7' or '7'  ->  7"""
     digits = re.sub(r"\D", "", ref or "")
-    return int(digits) if digits else None
+    return int(digits) if digits and len(digits) <= 9 else None
 
 
 # ===========================================================================
@@ -847,8 +896,14 @@ def gov_dashboard_page(department, status, query):
   <td>{pill(c['status'])}</td>
 </tr>""" for c in complaints)
 
+    storage_warning = ""
+    if ON_VERCEL and not USE_POSTGRES:
+        storage_warning = ('<div class="alert">Temporary storage: complaints may reset between visits. '
+                           'Connect a Postgres database (set DATABASE_URL) to keep them permanently.</div>')
+
     return page("Complaints", f"""
 <h1>Complaints</h1>
+{storage_warning}
 <p class="muted">{'Search results, best match first.' if query else 'Sorted by priority: unresolved first, then most urgent.'}</p>
 <div class="stats">{stat_boxes}</div>
 {trend_html}
@@ -938,7 +993,8 @@ def gov_complaint_page(c):
 # 6. WEB SERVER  (Python's built-in server - no Flask needed)
 # ===========================================================================
 
-MODEL = None             # trained at startup, retrained whenever an officer reassigns a complaint
+MODEL = None             # trained on first use, retrained whenever an officer reassigns a complaint
+MODEL_CORRECTIONS = -1   # how many corrections MODEL was trained with
 
 
 def officer_token():
@@ -990,31 +1046,37 @@ class ShikayatServer(BaseHTTPRequestHandler):
 
     # ---- POST: forms that change data ------------------------------------
     def do_POST(self):
-        global MODEL
-        length = int(self.headers.get("Content-Length", 0))
+        length = int(self.headers.get("Content-Length") or 0)
         form = {key: values[0] for key, values in parse_qs(self.rfile.read(length).decode()).items()}
+        path = urlparse(self.path).path.rstrip("/") or "/"
 
-        if self.path == "/citizen/submit" and form.get("text", "").strip():
-            result = analyse(MODEL, form["text"])
-            new_id = save_complaint(form.get("name", ""), form.get("phone", ""), form["text"], result)
+        if path == "/citizen/submit" and form.get("text", "").strip():
+            text = form["text"].strip()[:2000]
+            result = analyse(current_model(), text)
+            new_id = save_complaint(form.get("name", "").strip()[:100], form.get("phone", "").strip()[:20], text, result)
             return self.redirect(f"/citizen/complaint?id={new_id}")
 
-        if self.path == "/gov/login":
-            if form.get("password") == GOV_PASSWORD:
-                return self.redirect("/gov", cookie=f"session={officer_token()}; HttpOnly; Path=/; SameSite=Lax")
+        if path == "/gov/login":
+            if secrets.compare_digest(form.get("password", "").encode(), GOV_PASSWORD.encode()):
+                secure = "; Secure" if ON_HTTPS_HOST else ""
+                return self.redirect("/gov", cookie=f"session={officer_token()}; HttpOnly; Path=/; SameSite=Lax{secure}")
             return self.send_html(gov_login_page("Wrong password."))
 
-        if self.path.startswith("/gov") and not self.is_officer():
+        if path.startswith("/gov") and not self.is_officer():
             return self.redirect("/gov")
 
-        if self.path == "/gov/update" and form.get("status") in STATUSES:
-            update_complaint(int(form["id"]), form["status"], form.get("remark", "").strip())
-            return self.redirect(f"/gov/complaint?id={form['id']}")
+        complaint_id = parse_reference(form.get("id"))
+        if complaint_id is None or not get_complaint(complaint_id):
+            return self.redirect("/gov" if path.startswith("/gov") else "/")
 
-        if self.path == "/gov/reassign" and form.get("department") in DEPARTMENTS:
-            reassign_department(int(form["id"]), form["department"])
-            MODEL = train_classifier()  # the model learns from this correction immediately
-            return self.redirect(f"/gov/complaint?id={form['id']}")
+        if path == "/gov/update" and form.get("status") in STATUSES:
+            update_complaint(complaint_id, form["status"], form.get("remark", "").strip()[:2000])
+            return self.redirect(f"/gov/complaint?id={complaint_id}")
+
+        if path == "/gov/reassign" and form.get("department") in DEPARTMENTS:
+            reassign_department(complaint_id, form["department"])
+            current_model()  # the model learns from this correction immediately
+            return self.redirect(f"/gov/complaint?id={complaint_id}")
 
         self.redirect("/")
 
@@ -1028,28 +1090,92 @@ class ShikayatServer(BaseHTTPRequestHandler):
         return token is not None and secrets.compare_digest(token, officer_token())
 
     # ---- response helpers ------------------------------------------------
+    def send_security_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("Cache-Control", "no-store")  # pages show live complaint data
+
     def send_html(self, content, status=200):
+        body = content.encode()
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_security_headers()
         self.end_headers()
-        self.wfile.write(content.encode())
+        self.wfile.write(body)
 
     def send_file(self, text, filename):
+        body = text.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(body)))
+        self.send_security_headers()
         self.end_headers()
-        self.wfile.write(text.encode())
+        self.wfile.write(body)
 
     def redirect(self, location, cookie=None):
         self.send_response(303)  # "See Other": go to this page after a form submit
         self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
         if cookie:
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
 
     def log_message(self, *args):
         pass  # keep the terminal quiet
+
+
+class WSGIRequest(ShikayatServer):
+    """Runs the same request handler without a socket, so the app also works on WSGI hosts
+    (Vercel, gunicorn, ...). Only the input and output plumbing is replaced."""
+
+    def __init__(self, environ):
+        query = environ.get("QUERY_STRING", "")
+        self.path = (environ.get("PATH_INFO") or "/") + (f"?{query}" if query else "")
+        self.headers = {"Cookie": environ.get("HTTP_COOKIE", ""),
+                        "Content-Length": environ.get("CONTENT_LENGTH") or "0"}
+        self.rfile = environ["wsgi.input"]
+        self.wfile = io.BytesIO()
+        self.status, self.response_headers = 200, []
+
+    def send_response(self, code, message=None):
+        self.status = code
+
+    def send_header(self, keyword, value):
+        self.response_headers.append((keyword, str(value)))
+
+    def end_headers(self):
+        pass
+
+
+DATABASE_READY = False
+
+
+def app(environ, start_response):
+    """Standard WSGI entry point. Vercel loads it from app.py; `gunicorn app:app` also works."""
+    global DATABASE_READY
+    request = WSGIRequest(environ)
+    method = environ.get("REQUEST_METHOD", "GET").upper()
+    try:
+        if not DATABASE_READY:
+            setup_database()
+            DATABASE_READY = True
+        if method == "POST":
+            request.do_POST()
+        elif method in ("GET", "HEAD"):
+            request.do_GET()
+        else:
+            request.send_html(page("Not allowed", "<h1>Method not allowed</h1>"), status=405)
+    except Exception:
+        traceback.print_exc()  # shows up in the host's runtime logs
+        request = WSGIRequest(environ)
+        request.send_html(page("Error", "<h1>Something went wrong</h1>"
+                               "<p class='muted'>Please try again in a moment.</p>"), status=500)
+    body = b"" if method == "HEAD" else request.wfile.getvalue()
+    start_response(f"{request.status} {HTTPStatus(request.status).phrase}", request.response_headers)
+    return [body]
 
 
 # ===========================================================================

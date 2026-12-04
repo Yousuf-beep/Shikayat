@@ -1,0 +1,12 @@
+# Render Blueprint: lets Render set up the whole service from this file.
+# Render dashboard -> New + -> Blueprint -> pick this repository -> Apply.
+services:
+  - type: web
+    name: shikayat
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python shikayat.py
+    envVars:
+      - key: GOV_PASSWORD   # password for the government portal
+        sync: false         # Render asks you to type it in when you deploy

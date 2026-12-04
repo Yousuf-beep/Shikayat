@@ -97,7 +97,7 @@ Complaint text
 Logistic Regression scored about the same, but isn't in the syllabus. A word-count
 (CountVectorizer) version of Naive Bayes scored 77%, so TF-IDF was kept.
 
-**Tests:** 18 automated tests (`python -m unittest -v`), all passing. They cover each NLP
+**Tests:** 19 automated tests (`python -m unittest -v`), all passing. They cover each NLP
 function, grouped by syllabus module, plus a full end-to-end run through the real web server:
 citizen submits → tracks → downloads → officer logs in → searches → replies → reassigns → logs out.
 
@@ -125,7 +125,7 @@ python shikayat.py               # opens http://localhost:8000
 | `python shikayat.py` | Run the web app (officer password `officer123`) |
 | `python shikayat.py --demo` | Show the NLP pipeline on sample complaints in the terminal |
 | `python shikayat.py --evaluate` | Accuracy, precision/recall, confusion matrix |
-| `python -m unittest -v` | Run all 18 tests |
+| `python -m unittest -v` | Run all 19 tests |
 
 ## 8. Deployment
 
@@ -199,10 +199,10 @@ shikayat/
 ├── shikayat.py        # the whole app, in 7 labelled sections:
 │                      #   1 knowledge base · 2 NLP pipeline · 3 model training
 │                      #   4 database · 5 web pages · 6 web server · 7 entry point
-├── test_shikayat.py   # 18 unit + end-to-end tests
-├── requirements.txt   # scikit-learn, nltk
+├── test_shikayat.py   # 19 unit + end-to-end tests
+├── requirements.txt   # scikit-learn, nltk, psycopg (Postgres)
 ├── render.yaml        # one-click Render deployment
-├── api/index.py       # Vercel entry point
+├── app.py             # WSGI entry point (Vercel, gunicorn)
 ├── vercel.json        # Vercel routing
 ├── .vercelignore      # files Vercel doesn't need
 ├── screenshots/       # UI screenshots used in this README
@@ -214,7 +214,7 @@ shikayat/
 | NLP | NLTK (Porter stemmer), scikit-learn (TF-IDF, Naive Bayes, cosine similarity), regex |
 | Backend | Python `http.server` (built in) |
 | Frontend | Server-rendered HTML + CSS, mobile-friendly |
-| Database | SQLite (built in) |
+| Database | SQLite (built in), or Postgres when `DATABASE_URL` is set |
 | Hosting | Render or Vercel (free tiers) |
 
 ## 10. Limitations and future work
